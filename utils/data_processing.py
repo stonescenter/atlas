@@ -201,6 +201,116 @@ class ObservedTrajectoryIndex:
 
         return probs / valid_total
 
+class ObservedTrajectoryMix:
+    '''
+        q_obs(x | u, v) = lam_bda * q_freq(x | u, v) + (1 - lam_bda) * q_recent(x | u, v)
+    '''
+
+    def __init__(self, sources, destinations, timestamps):
+        self.transitions = defaultdict(list)
+
+        events = sorted(
+            zip(sources, destinations, timestamps),
+            key=lambda x: float(x[2]),
+        )
+
+        incident = defaultdict(list)
+
+        for u, v, t in events:
+            u, v, t = int(u), int(v), float(t)
+            incident[u].append((t, v))
+            incident[v].append((t, u))
+
+        for u, v, t_uv in events:
+            u, v, t_uv = int(u), int(v), float(t_uv)
+
+            for t_vx, x in incident[v]:
+                if t_vx > t_uv and x != u:
+                    self.transitions[(u, v)].append(
+                        (int(x), float(t_vx - t_uv))
+                    )
+
+    def get_distribution(
+        self,
+        previous_node,
+        current_node,
+        candidate_nodes,
+        mask,
+        beta=1.0,
+        lam_bda=0.5,
+        smoothing=0.0,
+    ):
+        candidate_nodes = np.asarray(candidate_nodes, dtype=np.int64)
+        mask = np.asarray(mask, dtype=bool)
+
+        if not 0.0 <= lam_bda <= 1.0:
+            raise ValueError("lam_bda must be between 0 and 1.")
+
+        if beta < 0:
+            raise ValueError("beta must be non-negative.")
+
+        probs_freq = np.zeros(len(candidate_nodes), dtype=np.float64)
+        probs_recent = np.zeros(len(candidate_nodes), dtype=np.float64)
+
+        # Candidate node -> index positions.
+        candidate_positions = defaultdict(list)
+        for i, node in enumerate(candidate_nodes):
+            if mask[i]:
+                candidate_positions[int(node)].append(i)
+
+        transitions = self.transitions.get(
+            (int(previous_node), int(current_node)), []
+        )
+
+        for node, delta_t in transitions:
+            positions = candidate_positions.get(node, [])
+
+            if not positions:
+                continue
+
+            # Frequency: each observed continuation contributes 1.
+            # Recency: recent continuations contribute more.
+            for i in positions:
+                probs_freq[i] += 1.0
+                probs_recent[i] += np.exp(-beta * delta_t)
+
+        # Normalize each component independently over valid candidates.
+        freq_total = probs_freq.sum()
+        recent_total = probs_recent.sum()
+
+        if freq_total > 0:
+            probs_freq /= freq_total
+
+        if recent_total > 0:
+            probs_recent /= recent_total
+
+        # If there is no observed support, use a uniform fallback.
+        if freq_total == 0 or recent_total == 0:
+            if mask.any():
+                uniform = mask.astype(np.float64) / mask.sum()
+
+                if freq_total == 0:
+                    probs_freq = uniform.copy()
+
+                if recent_total == 0:
+                    probs_recent = uniform.copy()
+
+        # Mixture of normalized frequency and recency distributions.
+        probs = (lam_bda * probs_freq  + (1.0 - lam_bda) * probs_recent )
+
+        # Optional smoothing over valid candidates.
+        if smoothing > 0:
+            probs[mask] += smoothing
+
+        # Keep invalid candidates at zero and renormalize.
+        probs[~mask] = 0.0
+        total = probs.sum()
+
+        if total > 0:
+            probs /= total
+
+        return probs.astype(np.float32)
+
 class ContextBase(Dataset):
     def __init__(self, graph, sampler):
         self.examples = []
@@ -833,6 +943,8 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
         sampler,
         num_nodes,
         trajectory_index,
+        beta,
+        lam_bda,
         supervision_mode="observed_hard",
         smoothing=0.0,
     ):
@@ -883,6 +995,15 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
                 smoothing=smoothing,
             )
 
+            target_probs = trajectory_index.get_distribution(
+                previous_node=src,
+                current_node=dst,
+                candidate_nodes=pos_context["neighbors"],
+                mask=pos_context["neighbors_masks"],
+                beta=beta,
+                lam_bda=lam_bda,
+                smoothing=smoothing,
+            )
             # If there is no empirical support, fall back to a uniform
             # distribution over the valid candidates so the walk loss remains
             # meaningful instead of collapsing to zero mass.
@@ -924,7 +1045,7 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
                 "neg_dst": neg_dst,
 
                 "pos_neighbors": pos_context["neighbors"],
-                "pos_deg_current": pos_context["deg_current"],
+                "pos_deg_current": pos_context["deg_current"], 
                 "pos_deg_neighbors": pos_context["neighbors_deg"],
                 "pos_delta_t": pos_context["neighbors_delta_t"],
                 "pos_mask": pos_context["neighbors_masks"],

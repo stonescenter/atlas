@@ -19,7 +19,7 @@ import torch.nn.functional as F
 
 from utils.graph import GraphStorage
 from utils.sampler import TemporalNeighborSampler
-from utils.data_processing import EdgeDataset, ObservedTrajectoryIndex
+from utils.data_processing import EdgeDataset, ObservedTrajectoryIndex, ObservedTrajectoryMix
 from model.time_encoder import TimeEncoder 
 from utils.data_processing import get_data, Graph, TemporalWalkSupervisionDataset, TemporalWalkLinkDataset
 from utils.data_processing import collate_temporal_walk, collate_temporal_walk_link, TemporalWalkSupervisionDataDriven
@@ -931,15 +931,13 @@ for dataset_name in datasets:
     )
     print("test_loader:", len(test_loader))
 
-    # Continuation counts depend only on the training events, not on the
-    # supervision mode. Build this potentially large index once per dataset.
-    trajectory_index = ObservedTrajectoryIndex(
+
+    trajectory_index = ObservedTrajectoryMix(
         sources=train_data.sources,
         destinations=train_data.destinations,
-        timestamps=train_data.timestamps,
-        max_horizon=None,
-        max_continuations=20,
+        timestamps=train_data.timestamps,        
     )
+
 
     for mode in modes:
         '''
@@ -958,6 +956,8 @@ for dataset_name in datasets:
             num_nodes=NUM_NODES,
             trajectory_index=trajectory_index,
             supervision_mode=mode,
+            beta=1,
+            lam_bda=0.5, # 0.5 is a reasonable default for balancing temporal and structural information
             smoothing=1e-3,
         )
 
