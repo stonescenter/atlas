@@ -355,7 +355,92 @@ class ContextBase(Dataset):
             "neighbors_masks": mask,
             "neighbors_edge_idxs": edge_idxs,
         }
+
+    def sample_negative_node(self, src, dst, ts=None, pool_size=16):
+        """
+            the negative node is likely to be:
+                - A neighbor of the true destination dst;
+                - Not equal to src or dst, but degree-similar to dst.
+
+            Conceptually, it creates a degree-aware hard negative.
+        """
+        if self.num_nodes <= 0:
+            return int(dst)
+        seen = {src, dst}
+
+        # get neighbors of dst
+        if ts is None:
+            candidate_nodes = set(self.graph.get_neighbors(dst, undirected=True, unique=True))
+        else:    
+            candidate_nodes = set(self.graph.get_neighbors(
+                dst,
+                timestamp=ts,
+                is_fordward=False,
+                undirected=True,
+                unique=True,
+            ))
+
+        # instead of random negatives, it samples nodes structurally close to dst.
+        # candidate_nodes = [node for node in candidate_nodes if node not in seen]
+        # we check if the edge exists before the current timestamp,
+        # and if it does, we exclude it from the candidate pool.
+        candidate_nodes = [node 
+                           for node in candidate_nodes 
+                           if node not in seen and not self.graph.edge_exists_before(src, node, ts)]
         
+        #It limits the candidate pool to at most 16 nodes.
+        if len(candidate_nodes) > pool_size:
+            candidate_nodes = list(np.random.choice(candidate_nodes, size=pool_size, replace=False))
+        if not candidate_nodes:
+            return None
+
+        # Nodes with degree similar to dst receive higher probability.
+        dst_degree = self.graph.get_degree(dst)
+        weights = np.ones(len(candidate_nodes), dtype=np.float32)
+        for idx, node in enumerate(candidate_nodes):
+            degree_gap = abs(self.graph.get_degree(node) - dst_degree)
+            weights[idx] = 1.0 + 1.0 / (1.0 + degree_gap)
+        weights = np.maximum(weights, 1e-6)
+        probs = weights / weights.sum()
+        
+        return int(np.random.choice(candidate_nodes, p=probs))
+
+    '''
+    def sample_negative_node(self, src, dst, ts=None, pool_size=16):
+        
+        seen = {src, dst}
+
+        candidate_nodes = set(
+            self.graph.get_neighbors(
+                dst,
+                timestamp=ts,
+                undirected=True,
+                unique=True,
+            )
+        )
+
+        candidate_nodes = [
+            node
+            for node in candidate_nodes
+            if node not in seen
+            and not self.graph.edge_exists_before(src, node, ts)
+        ]
+
+        if len(candidate_nodes) > pool_size:
+            candidate_nodes = list(
+                np.random.choice(
+                    candidate_nodes,
+                    size=pool_size,
+                    replace=False,
+                )
+            )
+
+        if not candidate_nodes:
+            return int(dst)
+
+        return int(np.random.choice(candidate_nodes))
+    '''
+    
     def get_last_iteraction(self, src, dst, t):
             
         last_time = self.graph.get_last_interaction(
@@ -384,7 +469,7 @@ class ContextBase(Dataset):
 #class TemporalWalkLinkDataset(torch.utils.data.Dataset):
 class TemporalWalkLinkDataset(ContextBase):
     
-    def __init__(self, edge_dataset, graph, sampler, num_nodes):
+    def __init__(self, edge_dataset, graph, sampler, num_nodes, is_fordward=True):
         super().__init__(graph, sampler)
         self.num_nodes = num_nodes
 
@@ -392,21 +477,27 @@ class TemporalWalkLinkDataset(ContextBase):
             src = int(sample["src"])
             dst = int(sample["dst"])
             ts = float(sample["ts"])
+            
+            pos_context = self.build_context(node=dst, ts=ts, is_forward=is_fordward)
+            if pos_context is None:
+                continue
+            
+            '''
+                old version
+                neg_dst = np.random.randint(0, num_nodes)
+                tries = 0
 
-            pos = self.build_context(dst, ts)
-            if pos is None:
+                while (neg_dst == dst or neg_dst == src) and tries < 20:
+                    neg_dst = np.random.randint(0, num_nodes)
+                    tries += 1
+            '''
+            
+            neg_dst = self.sample_negative_node(src=src, dst=dst, ts=ts)
+            if neg_dst is None:
                 continue
 
-            neg_dst = np.random.randint(0, num_nodes)
-            tries = 0
-
-            while (neg_dst == dst or neg_dst == src) and tries < 20:
-                neg_dst = np.random.randint(0, num_nodes)
-                tries += 1
-
-            # se nao tenho contexto continuo
-            neg = self.build_context(neg_dst, ts)
-            if neg is None:
+            neg_context = self.build_context(node=neg_dst, ts=ts)
+            if neg_context is None:
                 continue
 
             self.examples.append({
@@ -414,21 +505,19 @@ class TemporalWalkLinkDataset(ContextBase):
                 "dst": dst,
                 "neg_dst": neg_dst,
 
-                "pos_deg_current": pos["deg_current"],
-                "pos_neighbors": pos["neighbors"],
-                "pos_deg_neighbors": pos["neighbors_deg"],
-                "pos_delta_t": pos["neighbors_delta_t"],
-                "pos_mask": pos["neighbors_masks"],
-
-                "neg_deg_current": neg["deg_current"],
-                "neg_neighbors": neg["neighbors"],
-                "neg_deg_neighbors": neg["neighbors_deg"],
-                "neg_delta_t": neg["neighbors_delta_t"],
-                "neg_mask": neg["neighbors_masks"],
+                "pos_neighbors": pos_context["neighbors"],
+                "pos_deg_current": pos_context["deg_current"],
+                "pos_deg_neighbors": pos_context["neighbors_deg"],
+                "pos_delta_t": pos_context["neighbors_delta_t"],
+                "pos_mask": pos_context["neighbors_masks"],
+                "neg_deg_current": neg_context["deg_current"],
+                "neg_neighbors": neg_context["neighbors"],
+                "neg_deg_neighbors": neg_context["neighbors_deg"],
+                "neg_delta_t": neg_context["neighbors_delta_t"],
+                "neg_mask": neg_context["neighbors_masks"],
 
                 "target_idx": 0,   # earliest future neighbor
             })
-
 
     def __len__(self):
         return len(self.examples)
@@ -947,6 +1036,7 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
         lam_bda,
         supervision_mode="observed_hard",
         smoothing=0.0,
+        is_fordward=True
     ):
         super().__init__(graph, sampler)
 
@@ -966,34 +1056,10 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
             dst = int(sample["dst"])
             ts = float(sample["ts"])
 
-
-            '''
-                return {
-                    "deg_current": deg_current,
-                    "neighbors": neighbors, ## content 
-                    "neighbors_deg": deg_neighbors,
-                    "neighbors_times": times,
-                    "neighbors_delta_t": delta_t,
-                    "neighbors_masks": mask,
-                    "neighbors_edge_idxs": edge_idxs,
-                }
-            '''
-
-            pos_context = self.build_context(
-                node=dst,
-                ts=ts,
-            )
+            pos_context = self.build_context(node=dst, ts=ts, is_forward=is_fordward)
 
             if pos_context is None:
                 continue
-
-            target_probs = trajectory_index.get_distribution(
-                previous_node=src,
-                current_node=dst,
-                candidate_nodes=pos_context["neighbors"],
-                mask=pos_context["neighbors_masks"],
-                smoothing=smoothing,
-            )
 
             target_probs = trajectory_index.get_distribution(
                 previous_node=src,
@@ -1014,31 +1080,16 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
                 target_probs = np.zeros_like(pos_context["neighbors"], dtype=np.float32)
                 target_probs[valid_positions] = 1.0 / len(valid_positions)
 
-            neg_dst = self.sample_negative_node(
-                src=src,
-                dst=dst,
-                ts=ts,
-            )
+            neg_dst = self.sample_negative_node(src=src, dst=dst, ts=ts)
 
-            neg_context = self.build_context(
-                node=neg_dst,
-                ts=ts,
-            )
+            if neg_dst is None:
+                continue
+            
+            neg_context = self.build_context(node=neg_dst, ts=ts)
 
             if neg_context is None:
                 continue
 
-            '''
-                return {
-                    "deg_current": deg_current,
-                    "neighbors": neighbors, ## content 
-                    "neighbors_deg": deg_neighbors,
-                    "neighbors_times": times,
-                    "neighbors_delta_t": delta_t,
-                    "neighbors_masks": mask,
-                    "neighbors_edge_idxs": edge_idxs,
-                }
-            '''
             example = {
                 "src": src,
                 "dst": dst,
@@ -1074,44 +1125,6 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
 
             self.examples.append(example)
 
-    def sample_negative_node(
-        self,
-        src,
-        dst,
-        ts=None,
-        pool_size=16,
-    ):
-        seen = {src, dst}
-
-        candidate_nodes = set(
-            self.graph.get_neighbors(
-                dst,
-                timestamp=ts,
-                undirected=True,
-                unique=True,
-            )
-        )
-
-        candidate_nodes = [
-            node
-            for node in candidate_nodes
-            if node not in seen
-            and not self.graph.edge_exists_before(src, node, ts)
-        ]
-
-        if len(candidate_nodes) > pool_size:
-            candidate_nodes = list(
-                np.random.choice(
-                    candidate_nodes,
-                    size=pool_size,
-                    replace=False,
-                )
-            )
-
-        if not candidate_nodes:
-            return int(dst)
-
-        return int(np.random.choice(candidate_nodes))
 
     def __getitem__(self, idx):
         example = self.examples[idx].copy()

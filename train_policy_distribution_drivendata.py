@@ -20,7 +20,7 @@ import torch.nn.functional as F
 from utils.graph import GraphStorage
 from utils.sampler import TemporalNeighborSampler
 from utils.data_processing import EdgeDataset, ObservedTrajectoryIndex, ObservedTrajectoryMix
-from model.time_encoder import TimeEncoder 
+from model.time_encoder import TimeEncoder, build_time_encoder 
 from utils.data_processing import get_data, Graph, TemporalWalkSupervisionDataset, TemporalWalkLinkDataset
 from utils.data_processing import collate_temporal_walk, collate_temporal_walk_link, TemporalWalkSupervisionDataDriven
 from sklearn.metrics import roc_auc_score, average_precision_score
@@ -28,6 +28,7 @@ from utils.plots import *
 from utils.util import gradient_direction_stats
 from model.atlas import TemporalWalkEncoder
 from utils.md5 import ensure_directory, generate_md5_id
+from training.trainer import evaluate_link_prediction
 
 if torch.cuda.is_available():
     dev = 'cuda'
@@ -515,10 +516,12 @@ def train(
             f"| AP {ap:.4f}"
         )
 
-def train_walk_policy(
+def   train_walk_policy(
     model, 
-    train_loader, 
+    train_loader,
+    val_loader,
     device,
+    output_directory,
     optimizer,
     link_criterion,
     epochs=20,
@@ -530,20 +533,29 @@ def train_walk_policy(
     temperature=1.0, 
     label_smoothing=0.05,
     gradient_every=1, 
+    gradient_clip=1.0,
     debug=False
 ):
-    '''
-    assert supervision_mode in {
-        "earliest",
-        "sampled",
-        "soft",
-    }
-    '''
+
     assert supervision_mode in {
         "observed_hard",
         "observed_sampled",
         "observed_soft",
     }
+
+    output_directory = ensure_directory(output_directory)
+    ################################################
+    
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(
+        optimizer,
+        mode="max",
+        factor=0.5,
+        patience=5,
+        min_lr=1e-6,
+    )
+
+    checkpoint_path = output_directory / "atlas_downstream_best.pt"
+    best_validation_ap = -float("inf")
 
     gradient_history = []
     global_step = 0
@@ -559,6 +571,8 @@ def train_walk_policy(
         epoch_labels = []
 
         for batch in train_loader:
+            optimizer.zero_grad(set_to_none=True)
+
             previous_nodes = batch["src"].long().to(device)
             current_nodes = batch["dst"].long().to(device)
             neg_dst = batch["neg_dst"].long().to(device)
@@ -577,6 +591,20 @@ def train_walk_policy(
             neg_delta_t = batch["neg_delta_t"].float().to(device)
             neg_mask = batch["neg_mask"].bool().to(device)
 
+            if global_step == 0 and debug:
+                print("same destinations:", (current_nodes == neg_dst).sum().item())
+                print("same neighbor tensors:", torch.equal(pos_neighbors, neg_neighbors))
+                print("same masks:", torch.equal(pos_mask, neg_mask))
+
+                print("equal negative destinations:",
+                    (neg_dst == current_nodes).float().mean().item())
+
+                print("unique negative destinations:",
+                    neg_dst.unique().numel())
+
+                print("unique positive destinations:",
+                    current_nodes.unique().numel())
+
             walk_logits, pos_score = model(
                 previous_nodes,
                 current_nodes,
@@ -588,6 +616,13 @@ def train_walk_policy(
             )
 
             walk_logits = walk_logits.masked_fill(~pos_mask, -1e9)
+
+            if global_step == 0 and debug:
+                valid_logits = walk_logits[pos_mask]
+                print("walk logits mean:", valid_logits.mean().item())
+                print("walk logits std:", valid_logits.std().item())
+                print("walk logits min:", valid_logits.min().item())
+                print("walk logits max:", valid_logits.max().item())
 
             # Experiments 1 and 2
             #if supervision_mode in {"earliest", "sampled"}:
@@ -607,8 +642,23 @@ def train_walk_policy(
             elif supervision_mode == "observed_soft":
 
                 target_probs = batch["target_probs"].float().to(device)
+                
                 if target_probs.ndim != 2:
                     target_probs = target_probs.unsqueeze(0)
+
+                # Diagnostics here
+                if global_step == 0 and debug:
+                    valid_counts = pos_mask.sum(dim=1)
+
+                    print("pos_mask shape:", pos_mask.shape)
+                    print("valid candidates per row:", valid_counts)
+                    print("empty rows:", (~pos_mask.any(dim=1)).sum().item())
+                    print("target mass before mask:", target_probs.sum(dim=1))
+                    print(
+                        "target mass after mask:",
+                        (target_probs * pos_mask.to(target_probs.dtype)).sum(dim=1),
+                    )                
+                
                 if target_probs.shape[1] != walk_logits.shape[1]:
                     target_probs = target_probs[:, : walk_logits.shape[1]]
                     if target_probs.shape[1] < walk_logits.shape[1]:
@@ -622,6 +672,8 @@ def train_walk_policy(
                 valid_mask = pos_mask.to(target_probs.dtype)
                 target_probs = target_probs * valid_mask
 
+
+                '''
                 total = target_probs.sum(dim=-1, keepdim=True)
                 needs_fallback = (total <= 1e-12).squeeze(-1)
 
@@ -637,9 +689,44 @@ def train_walk_policy(
                         fallback,
                         target_probs,
                     )
+                '''
 
                 target_probs = target_probs / (target_probs.sum(dim=-1, keepdim=True) + 1e-12)
+
+                if global_step == 0 and debug:
+                    row = 0
+                    print("candidate nodes:", pos_neighbors[row].detach().cpu())
+                    print("candidate mask:", pos_mask[row].detach().cpu())
+                    print("target probabilities:", target_probs[row].detach().cpu())
+                    print("target node:", pos_neighbors[row, target_probs[row].argmax()].item())
+                    print("target min:", target_probs.min().item())
+                    print("target max:", target_probs.max().item())
+                    print("target nonzero per row:", (target_probs > 1e-8).sum(dim=1))
+                    print("target std per row:", target_probs.std(dim=1))
+                    print("target argmax:", target_probs.argmax(dim=1))
+                    print(
+                        "target argmax position:",
+                        target_probs[row].argmax().item(),
+                    )
+                    print(
+                        "target argmax node:",
+                        pos_neighbors[row, target_probs[row].argmax()].item(),
+                    )
+                    print(
+                        "target entropy:",
+                        -(target_probs[row] *
+                        torch.log(target_probs[row].clamp_min(1e-12))).sum().item(),
+                    )
+
+
                 log_probs = F.log_softmax(walk_logits / temperature, dim=-1)
+
+                if global_step == 0 and debug:
+                    valid_logits = walk_logits[row][pos_mask[row]]
+                    print("valid walk logits:", valid_logits.detach().cpu())
+                    print("valid log-probabilities:", log_probs[row][pos_mask[row]].detach().cpu())
+                    print("valid logit std:", valid_logits.std().item())
+
                 walk_loss = F.kl_div(log_probs, target_probs, reduction="batchmean")
 
             # negative edge: (src, neg_dst, t)
@@ -653,9 +740,24 @@ def train_walk_policy(
                 neg_mask,
             )
 
+            if global_step == 0 and debug:
+                print("pos_score:", pos_score[:10].detach().cpu())
+                print("neg_score:", neg_score[:10].detach().cpu())
+                print(
+                    "score difference:",
+                    (pos_score - neg_score).abs().mean().item(),
+                )
+                print("pos score std:", pos_score.std().item())
+                print("neg score std:", neg_score.std().item())
+
+
+
             pos_labels = torch.ones_like(pos_score)
             neg_labels = torch.zeros_like(neg_score)
-            link_loss = ( link_criterion(pos_score, pos_labels) +  link_criterion(neg_score, neg_labels))
+            link_loss = ( 
+                link_criterion(pos_score, pos_labels) +  
+                link_criterion(neg_score, neg_labels))
+            
             loss = ( lambda_walk * walk_loss + lambda_link * link_loss)
 
             if track_gradients and global_step % gradient_every == 0:
@@ -664,9 +766,19 @@ def train_walk_policy(
                 grad_stats["epoch"] = epoch
                 gradient_history.append(grad_stats)
 
-            optimizer.zero_grad()
+            #optimizer.zero_grad()
             loss.backward()
 
+            if global_step == 0 and debug:
+                for name, parameter in model.named_parameters():
+                    if parameter.grad is not None:
+                        print(
+                            name,
+                            "grad norm:", parameter.grad.norm().item(),
+                            "param norm:", parameter.data.norm().item(),
+                        )
+
+            # avoid exploding gradients by clipping
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
 
@@ -709,6 +821,9 @@ def train_walk_policy(
             f"{grad_msg}"
         )
 
+    val_metrics = evaluate_link_prediction(model, val_loader, device)
+    scheduler.step(val_metrics["ap"])
+
     if track_gradients and gradient_plot_path is not None:
         try:
             plot_gradient_directions(gradient_history, gradient_plot_path)
@@ -716,82 +831,33 @@ def train_walk_policy(
         except Exception as exc:
             print(f"Warning: could not save gradient plot to {gradient_plot_path}: {exc}")
 
-    return gradient_history
-
-@torch.no_grad()
-def evaluate_link_prediction(model, loader, device):
-    model.eval()
-
-    all_scores = []
-    all_labels = []
-
-    for batch in loader:
-        src = batch["src"].long().to(device)
-        dst = batch["dst"].long().to(device)
-        neg_dst = batch["neg_dst"].long().to(device)
-
-        pos_neighbors = batch["pos_neighbors"].long().to(device)
-        pos_deg_current = batch["pos_deg_current"].float().to(device)
-        pos_deg_neighbors = batch["pos_deg_neighbors"].float().to(device)
-        pos_delta_t = batch["pos_delta_t"].float().to(device)
-        pos_mask = batch["pos_mask"].bool().to(device)
-
-        neg_neighbors = batch["neg_neighbors"].long().to(device)
-        neg_deg_current = batch["neg_deg_current"].float().to(device)
-        neg_deg_neighbors = batch["neg_deg_neighbors"].float().to(device)
-        neg_delta_t = batch["neg_delta_t"].float().to(device)
-        neg_mask = batch["neg_mask"].bool().to(device)
-
-        _, pos_score = model(
-            src,
-            dst,
-            pos_neighbors,
-            pos_deg_current,
-            pos_deg_neighbors,
-            pos_delta_t,
-            pos_mask,
+    if val_metrics["ap"] > best_validation_ap:
+        best_validation_ap = val_metrics["ap"]
+        torch.save(
+            {
+                "model_state_dict": model.state_dict(),
+                "epoch": epoch,
+                "validation": val_metrics,
+                "model_configuration": {
+                    "num_nodes": model.embedding.num_embeddings - 1,
+                    "embedding_dim": model.embedding.embedding_dim,
+                    "time_dim": model.time_encoder.dimension,
+                    "hidden_dim": model.walk_head.in_features,
+                    "pad_node": model.embedding.padding_idx,
+                    "time_encoder_type": time_encoder_type,
+                },
+            },
+            checkpoint_path,
         )
 
-        _, neg_score = model(
-            src,
-            neg_dst,
-            neg_neighbors,
-            neg_deg_current,
-            neg_deg_neighbors,
-            neg_delta_t,
-            neg_mask,
-        )
+    print(
+        "Validation:\n "
+        f"| AUC {val_metrics['auc']:.4f} "
+        f"| AP {val_metrics['ap']:.4f}"
+    )
 
-        scores = torch.cat([pos_score, neg_score], dim=0)
-        labels = torch.cat([
-            torch.ones_like(pos_score),
-            torch.zeros_like(neg_score),
-        ], dim=0)
+    return gradient_history, checkpoint_path
 
-        scores = torch.sigmoid(scores)
-
-        all_scores.append(scores.cpu())
-        all_labels.append(labels.cpu())
-
-    #print("Scores:", len(all_scores))
-    #print("Labels:", len(all_labels))
-
-    if not all_scores or not all_labels:
-        print("Warning: evaluation loader produced no examples; returning NaN metrics.")
-        return {"auc_roc": float("nan"), "ap": float("nan")}
-
-    y_score = torch.cat(all_scores).numpy()
-    y_true = torch.cat(all_labels).numpy()
-
-    auc = roc_auc_score(y_true, y_score)
-    ap = average_precision_score(y_true, y_score)
-
-    print(f"Test AUC-ROC: {auc:.4f} | AP: {ap:.4f}")
-
-    return {
-        "auc_roc": auc,
-        "ap": ap,
-    }
 
 PATH_DATASET = './data/'
 
@@ -813,11 +879,14 @@ dropout = 0.1 # 0.2  # 0.1
 
 track_gradients = True
 
-split_masks = "None"
+split_masks = "isolated"
 #split_masks = "expanded" 
 
-lambda_walks = [0.3] # auxiliary task
-lambda_links = [1] # main task
+#lambda_walks = [0.5, 0.3, 0.7, 0.1, 0.2, 1.0] # auxiliary task
+#lambda_links = [0.5, 0.7, 0.3, 1.0, 1.0, 1.0] # main task
+
+lambda_walks = [0.5, 0.3, 0.7] # auxiliary task
+lambda_links = [0.5, 0.7, 0.3] # main task
 
 #modes = ["earliest", "sampled", "soft"]
 #modes = ["soft"]
@@ -878,7 +947,7 @@ for dataset_name in datasets:
     val_mask = (timestamps > val_time) & (timestamps <= test_time)
     test_mask = timestamps > test_time
 
-    train_data = EdgeDataset(
+    train_edges = EdgeDataset(
         sources[train_mask],
         destinations[train_mask],
         timestamps[train_mask],
@@ -886,7 +955,13 @@ for dataset_name in datasets:
         labels[train_mask],
     )
 
-    test_data = EdgeDataset(
+    validation_edges = EdgeDataset(
+        sources[val_mask], destinations[val_mask],
+        timestamps[val_mask], edge_idxs[val_mask],
+        labels[val_mask]
+    )
+    
+    test_edges = EdgeDataset(
         sources[test_mask],
         destinations[test_mask],
         timestamps[test_mask],
@@ -901,12 +976,34 @@ for dataset_name in datasets:
         edge_idxs=edge_idxs[train_mask]
     )
 
-    graph_eval = GraphStorage(
-        sources[test_mask],
-        destinations[test_mask],
-        timestamps[test_mask],
-        edge_idxs=edge_idxs[test_mask]
-    )
+    if split_masks == "expanded":
+        graph_validation = GraphStorage(
+            sources[timestamps <= test_time],
+            destinations[timestamps <= test_time],
+            timestamps[timestamps <= test_time],
+            edge_idxs=edge_idxs[timestamps <= test_time]
+        )
+
+        graph_test = GraphStorage(sources[test_mask], destinations[test_mask], timestamps[test_mask], edge_idxs[edge_idxs[test_mask]])
+
+    elif split_masks == "isolated":
+    
+        graph_validation = GraphStorage(
+            sources[val_mask],
+            destinations[val_mask],
+            timestamps[val_mask],
+            edge_idxs=edge_idxs[val_mask]
+        )
+
+        graph_test = GraphStorage(
+            sources[test_mask],
+            destinations[test_mask],
+            timestamps[test_mask],
+            edge_idxs=edge_idxs[test_mask]
+        )
+        
+    else:
+        print("not strategy for masking")
 
     all_nodes = set(sources) | set(destinations)
     max_node_id = max(all_nodes) if all_nodes else 0
@@ -916,26 +1013,53 @@ for dataset_name in datasets:
     print("Num nodes:", NUM_NODES)
     print("Max : ", max_node_id)
 
-    sampler_train = TemporalNeighborSampler(graph_train, num_neighbors=num_neighbors, pad_node=PAD_NODE)
-    sampler_eval = TemporalNeighborSampler(graph_eval, num_neighbors=num_neighbors, pad_node=PAD_NODE)
+    train_sampler = TemporalNeighborSampler(
+        graph_train, num_neighbors=num_neighbors, pad_node=PAD_NODE)
+    
+    validation_sampler = TemporalNeighborSampler(
+        graph_validation, num_neighbors=num_neighbors, pad_node=PAD_NODE)
 
-    test_walks = TemporalWalkLinkDataset(test_data, graph_eval, sampler_eval, num_nodes=NUM_NODES)
-    print("test_walks", len(test_walks))
+    test_sampler = TemporalNeighborSampler(
+        graph_test, num_neighbors=num_neighbors, pad_node=PAD_NODE
+    )
 
-    test_loader = DataLoader(
-        test_walks,
+    validation_dataset = TemporalWalkLinkDataset(
+        validation_edges,
+        graph_validation,
+        validation_sampler,
+        num_nodes=NUM_NODES,
+        is_fordward=True
+    )
+   
+    test_dataset = TemporalWalkLinkDataset(
+        test_edges,
+        graph_test, 
+        test_sampler,
+        num_nodes=NUM_NODES,
+        is_fordward=False
+    )
+
+    validation_loader = DataLoader(
+        validation_dataset,
         batch_size=batch_size,
         shuffle=False,
         num_workers=4,
         collate_fn=collate_temporal_walk_link,
     )
-    print("test_loader:", len(test_loader))
+
+    test_loader = DataLoader(
+        test_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=4,
+        collate_fn=collate_temporal_walk_link,
+    )
 
 
     trajectory_index = ObservedTrajectoryMix(
-        sources=train_data.sources,
-        destinations=train_data.destinations,
-        timestamps=train_data.timestamps,        
+        sources=train_edges.sources,
+        destinations=train_edges.destinations,
+        timestamps=train_edges.timestamps,        
     )
 
 
@@ -950,13 +1074,14 @@ for dataset_name in datasets:
         )
         '''
         train_dataset = TemporalWalkSupervisionDataDriven(
-            edge_dataset=train_data,
+            edge_dataset=train_edges,
             graph=graph_train,
-            sampler=sampler_train,
+            sampler=train_sampler,
             num_nodes=NUM_NODES,
             trajectory_index=trajectory_index,
             supervision_mode=mode,
             beta=1,
+            is_fordward=True, # training with positive context
             lam_bda=0.5, # 0.5 is a reasonable default for balancing temporal and structural information
             smoothing=1e-3,
         )
@@ -1000,6 +1125,8 @@ for dataset_name in datasets:
                 set_seed(2020 + run_idx)
                 print(f"\nRun {run_idx + 1}/{n_runs}...")
 
+                time_encoder = build_time_encoder(time_encoder_type, time_dim)
+
                 model = TemporalWalkEncoder(
                     num_nodes=NUM_NODES,
                     embedding_dim=embedding_dim,
@@ -1008,35 +1135,60 @@ for dataset_name in datasets:
                     pad_node=PAD_NODE, 
                     dropout=dropout,
                     debug=False,
+                    time_encoder=time_encoder
                 ).to(device)
 
-                optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=1e-4)
+                time_parameter_ids = {id(p) for p in model.time_encoder.parameters()}
+                model_parameters = [
+                    parameter for parameter in model.parameters()
+                    if id(parameter) not in time_parameter_ids
+                ]
+
+                #optimizer = torch.optim.AdamW(model.parameters(), lr=5e-4, weight_decay=1e-4)
+
+                optimizer = torch.optim.AdamW([
+                    {
+                        "params": model.time_encoder.parameters(),
+                        "lr": time_learning_rate
+                    },
+                    {
+                        "params": model_parameters,
+                        "lr": learning_rate
+                    }
+                    ],
+                    weight_decay=weight_decay,
+                ) 
+
                 link_criterion = nn.BCEWithLogitsLoss()
 
                 path_plot = os.path.join(
-                    experiment,
+                    experiment / "training",
                     f"gradient_cosine_walk_{mode}_{lambda_walk}_link_{lambda_link}_run_{run_idx}.png",
                 )
 
                 train_walk_policy(
                     model,
                     train_loader,
+                    validation_loader,
                     device=device,
+                    output_directory=experiment / "training",
                     optimizer=optimizer,
                     link_criterion=link_criterion,
                     epochs=epochs,
                     lambda_walk=lambda_walk,
                     lambda_link=lambda_link,
                     supervision_mode=mode,
-                    track_gradients=False,
+                    track_gradients=track_gradients,
                     gradient_plot_path=path_plot,
                     gradient_every=10,
                     temperature=1.2,
                     label_smoothing=0.0,
                     debug=False,
                 )
+
                 metrics = evaluate_link_prediction(model, test_loader, device)
-                auc_scores.append(metrics["auc_roc"])
+
+                auc_scores.append(metrics["auc"])
                 ap_scores.append(metrics["ap"])
 
             mean_auc = np.mean(auc_scores)
@@ -1045,6 +1197,7 @@ for dataset_name in datasets:
             std_ap = np.std(ap_scores, ddof=1)
 
             print(f"Summary for {dataset_name} | {mode} | lambda_walk={lambda_walk} | lambda_link={lambda_link}")
+            print(f"Testing:")
             print(f"  AUC mean ± std: {mean_auc:.4f} ± {std_auc:.4f}")
             print(f"  AP  mean ± std: {mean_ap:.4f} ± {std_ap:.4f}")
 
