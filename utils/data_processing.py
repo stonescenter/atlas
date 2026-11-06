@@ -236,7 +236,7 @@ class ObservedTrajectoryMix:
         current_node,
         candidate_nodes,
         mask,
-        beta=1.0,
+        beta=1.0, # more recent edges
         lam_bda=0.5,
         smoothing=0.0,
     ):
@@ -1034,7 +1034,7 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
         trajectory_index,
         beta,
         lam_bda,
-        supervision_mode="observed_hard",
+        supervision_mode="earliest",
         smoothing=0.0,
         is_fordward=True
     ):
@@ -1046,9 +1046,13 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
         self.smoothing = smoothing
 
         assert supervision_mode in {
-            "observed_hard",
-            "observed_sampled",
-            "observed_soft",
+            #"observed_hard",
+            #"observed_sampled",
+            #"observed_soft",
+
+            "earliest",
+            "sampled",
+            "soft",
         }
 
         for sample in edge_dataset:
@@ -1110,12 +1114,12 @@ class TemporalWalkSupervisionDataDriven(ContextBase):
                 "target_probs": target_probs.astype(np.float32),
             }
 
-            if supervision_mode == "observed_hard":
+            if supervision_mode == "earliest":
                 example["target_idx"] = int(
                     np.argmax(target_probs)
                 )
 
-            elif supervision_mode == "observed_sampled":
+            elif supervision_mode == "sampled":
                 example["target_idx"] = int(
                     np.random.choice(
                         len(target_probs),

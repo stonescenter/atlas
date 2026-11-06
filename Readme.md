@@ -160,20 +160,50 @@ Create a conda env and install all dependencies from file ``env.yml``
 
 # Training
 
-Run
+The aim is learn two objetives at same time.
 
-```bash
-python train_policy_distribution_supervised.py
+```math
+\lambda_{\mathrm{link}}\mathcal{L}_{\mathrm{link}}
++
+\lambda_{\mathrm{walk}}\mathcal{L}_{\mathrm{walk}}.
+
+```
+1. We could learn the walk policy through a supervised exponential signal q and a policy $`\pi_\theta `$: 
+
+```math
+q(x_i \mid v,t)=
+\frac{
+\exp(-\beta \Delta t_i)
+}{
+\sum_{x_j \in \mathcal{N}(v,t)}
+\exp(-\beta \Delta t_j)
+}
 ```
 
-or
+```math
+\mathcal{L}_{walk}=
+-\sum_{x_i \in \mathcal{N}(v,t)}
+q(x_i\mid v,t)
+\log
+\pi_\theta(x_i\mid u,v,t).
+```
+
+
+Clean version :
 
 ```bash
 python train_policy_multi-task.py \
     --dataset wikipedia \
     --epochs 20 \
-    --batch-size 64 
+    --runs 5 \
+    --batch-size 64 \
 ```
+or (in develop mode):
+
+```bash
+python train_policy_distribution_supervised.py
+```
+
 
 ---
 
