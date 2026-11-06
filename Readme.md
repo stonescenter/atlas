@@ -171,6 +171,7 @@ The aim is learn two objetives at same time.
 1. We could learn the walk policy through a supervised exponential signal q and a policy $`\pi_\theta `$: 
 
 ```math
+\begin{equation}
 q(x_i \mid v,t)=
 \frac{
 \exp(-\beta \Delta t_i)
@@ -178,21 +179,24 @@ q(x_i \mid v,t)=
 \sum_{x_j \in \mathcal{N}(v,t)}
 \exp(-\beta \Delta t_j)
 }
+\end{equation}
 ```
 
 ```math
+\begin{equation}
 \mathcal{L}_{walk}=
 -\sum_{x_i \in \mathcal{N}(v,t)}
 q(x_i\mid v,t)
 \log
 \pi_\theta(x_i\mid u,v,t).
+\end{equation}
 ```
 
 
 Clean version :
 
 ```bash
-python train_policy_multi-task.py \
+python train_policy_supervised_multi-task.py \
     --dataset wikipedia \
     --epochs 20 \
     --runs 5 \
@@ -204,7 +208,60 @@ or (in develop mode):
 python train_policy_distribution_supervised.py
 ```
 
+2. This second version use a different approach. Atlas learns a temporal transition policy using data-driven auxiliary supervision that integrates empirical transition frequencies and temporal recency:
 
+```math
+\begin{equation}
+q_{\mathrm{freq}}(x \mid u,v)
+=
+\frac{N(u,v,x)}
+{\sum_{x' \in \mathcal{C}(v,t)} N(u,v,x')}
+\end{equation}
+
+
+```
+
+```math
+\begin{equation}
+q_{\mathrm{recent}}(x \mid u,v,t)
+=
+\frac{
+\sum_{k \in \mathcal{E}_{u,v,x}}
+\exp(-\beta \Delta t_k)
+}{
+\sum_{x' \in \mathcal{C}(v,t)}
+\sum_{k \in \mathcal{E}_{u,v,x'}}
+\exp(-\beta \Delta t_k)
+}
+\end{equation}
+```
+
+```math
+\begin{equation}
+q_{\mathrm{obs}}(x \mid u,v,t)
+=
+\lambda_{\mathrm{mix}} q_{\mathrm{freq}}(x \mid u,v)
++
+(1-\lambda_{\mathrm{mix}})
+q_{\mathrm{recent}}(x \mid u,v,t)
+\end{equation}
+```
+
+N(u, v, x) counts observed continuation u-v-x.
+
+Finally :
+
+```math
+\mathcal{L}_{walk}=
+-\sum_{x_i \in \mathcal{N}(v,t)}
+q_{\mathrm{obs}}(x_i\mid v,t)\log\pi_\theta(x_i\mid u,v,t).
+```
+
+Run (in develop mode):
+
+```bash
+python train_policy_distribution_drivendata.py
+```
 ---
 
 # Evaluation
