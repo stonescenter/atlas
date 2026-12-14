@@ -152,14 +152,14 @@ def  train_walk_policy(
             current_nodes = batch["dst"].long().to(device)
             neg_dst = batch["neg_dst"].long().to(device)
 
-            # positive context
+            # positive context is used for walk policy learning
             pos_neighbors = batch["pos_neighbors"].long().to(device)
             pos_deg_current = batch["pos_deg_current"].long().to(device)
             pos_deg_neighbors = batch["pos_deg_neighbors"].long().to(device)
             pos_delta_t = batch["pos_delta_t"].float().to(device)
             pos_mask = batch["pos_mask"].bool().to(device)
 
-            # negative context
+            # negative context is used for link prediction learning
             neg_neighbors = batch["neg_neighbors"].long().to(device)
             neg_deg_current = batch["neg_deg_current"].long().to(device)
             neg_deg_neighbors = batch["neg_deg_neighbors"].long().to(device)
@@ -260,7 +260,6 @@ def  train_walk_policy(
                 grad_stats["epoch"] = epoch
                 gradient_history.append(grad_stats)
 
-            #optimizer.zero_grad()
             loss.backward()
 
             # avoid exploding gradients by clipping

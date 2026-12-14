@@ -7,8 +7,8 @@ from dataclasses import asdict, dataclass
 from .data_processing import EdgeDataset
 from .graph import GraphStorage
 from .sampler import TemporalNeighborSampler
-from .data_processing import TemporalWalkSupervisionDataset
-from .data_processing import collate_temporal_walk_link
+from .data_processing import TemporalWalkSupervisionDataset, TemporalWalkLinkDataset, TemporalWalkSupervisionDataDriven, TemporalWalkSupervisionDatasetFeat
+from .data_processing import collate_temporal_walk_link, ObservedTrajectoryMix
 
 class TemporalLinkNeighborLoader:
 
@@ -123,6 +123,8 @@ class AtlasLoaders:
     test_loader: DataLoader
     num_nodes: int
     pad_node: int
+    edge_dim: int
+    node_dim: int
 
 def load_loaders(
     path_file: str,
@@ -130,10 +132,11 @@ def load_loaders(
     batch_size: int = 128,
     num_neighbors: int = 30,
     supervision_mode: str = "soft",
+    type_context: str = "supervision",
     split_masks: str = "expanded",
     num_workers: int = 4,
     testing_mode: bool = False,
-    beta = 0.001
+    beta = 1
 ) -> AtlasLoaders:
     """Build chronological train/validation/test Atlas loaders.
 
@@ -143,14 +146,14 @@ def load_loaders(
     """
     
     graph_df = pd.read_csv('{}/ml_{}.csv'.format(path_file, dataset_name))
-    #edge_features = np.load('{}/ml_{}.npy'.format(path_file, dataset_name))
-    #node_features = np.load('{}/ml_{}_node.npy'.format(path_file, dataset_name)) 
+    edge_features = np.load('{}/ml_{}.npy'.format(path_file, dataset_name))
+    node_features = np.load('{}/ml_{}_node.npy'.format(path_file, dataset_name)) 
         
     required = {"u", "i", "ts", "idx", "label"}
     missing = required.difference(graph_df.columns)
     if missing:
         raise ValueError(f"Dataset is missing columns: {sorted(missing)}")
-   
+  
     # source = frame["u"].to_numpy()
     # destination = frame["i"].to_numpy()
     # timestamp = frame["ts"].to_numpy()
@@ -159,7 +162,16 @@ def load_loaders(
 
     if testing_mode:
         graph_df = graph_df.head(10000)
+        edge_features = edge_features[:10000]
+        node_features = node_features[:10000]
         print("Testing mode: using only first 10000 edges for quick testing.")
+
+    if edge_features is None:
+        edge_features = torch.zeros((len(graph_df), 1))
+        edge_dim = 1
+
+    edge_dim = 0 if edge_features is None else edge_features.shape[1]
+    node_dim = 0 if node_features is None else node_features.shape[1]
 
     source = graph_df.u.values
     destination = graph_df.i.values
@@ -242,34 +254,43 @@ def load_loaders(
         graph_test, num_neighbors=num_neighbors, pad_node=pad_node
     )
 
-    train_dataset = TemporalWalkSupervisionDataset(
+    train_dataset = load_contexts(
         train_edges,
         graph_train,
         train_sampler,
         num_nodes=num_nodes,
         supervision_mode=supervision_mode,
+        type_context=type_context,
         beta=beta,
-        is_fordward=True # future neighbors
+        is_fordward=True, # future neighbors
+        edge_features=edge_features,
+        node_features=node_features
     )
 
-    validation_dataset = TemporalWalkSupervisionDataset(
+    validation_dataset = load_contexts(
         validation_edges,
         graph_validation,
         validation_sampler,
         num_nodes=num_nodes,
         supervision_mode=supervision_mode,
+        type_context=type_context,
         beta=beta,
-        is_fordward=True
+        is_fordward=True,
+        edge_features=edge_features,
+        node_features=node_features        
     )
 
-    test_dataset = TemporalWalkSupervisionDataset(
+    test_dataset = load_contexts(
         test_edges,
         graph_test,
         test_sampler,
         num_nodes=num_nodes,
         supervision_mode=supervision_mode,
+        type_context=type_context,
         beta=beta,
-        is_fordward=False
+        is_fordward=False, # past neighbors,
+        edge_features=edge_features,
+        node_features=node_features        
     )
 
     loader_arguments = dict(
@@ -291,5 +312,74 @@ def load_loaders(
         ),
         num_nodes=num_nodes,
         pad_node=pad_node,
+        edge_dim=edge_dim,
+        node_dim=node_dim
     )
 
+def load_contexts(
+    edges, graph, sampler,
+    num_nodes, supervision_mode,
+    beta, is_fordward, 
+    edge_features=None,
+    node_features=None,
+    lam_bda=0.5,
+    type_context="supervision"
+
+    ):
+
+    dataset = None
+
+    if type_context == "supervision":
+        dataset = TemporalWalkSupervisionDataset(
+            edges,
+            graph,
+            sampler,
+            num_nodes=num_nodes,
+            supervision_mode=supervision_mode,
+            beta=beta,
+            is_fordward=is_fordward # future neighbors
+        )
+    elif type_context == "link":
+    
+        dataset = TemporalWalkLinkDataset(
+            edges,
+            graph,
+            sampler,
+            num_nodes=num_nodes,
+            is_fordward=is_fordward
+        )
+    elif type_context == "datadriven":
+        
+        trajectory_index = ObservedTrajectoryMix(
+            sources=edges.sources,
+            destinations=edges.destinations,
+            timestamps=edges.timestamps,        
+        )
+
+        dataset = TemporalWalkSupervisionDataDriven(
+            edges,
+            graph,
+            sampler,
+            num_nodes=num_nodes,
+            trajectory_index=trajectory_index,
+            supervision_mode=supervision_mode,
+            beta=beta,
+            is_fordward=is_fordward, # training with positive context
+            lam_bda=lam_bda, # 0.5 is a reasonable default for balancing temporal and structural information
+            smoothing=1e-3,
+        )
+    elif type_context == "with_features":
+        
+        dataset = TemporalWalkSupervisionDatasetFeat(
+            edges,
+            graph,
+            sampler,
+            num_nodes=num_nodes,
+            node_features=node_features,
+            edge_features=edge_features,
+            supervision_mode=supervision_mode,
+            beta=beta,
+            is_fordward=is_fordward
+        )
+
+    return dataset
