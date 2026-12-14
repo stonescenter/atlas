@@ -1,4 +1,4 @@
-# Atlas: Learning Temporal Transition Policies for Dynamic Graph Representation Learning
+# Atlas: Auxiliary Temporal Learning of Adaptive Walk Policies for Link Prediction in Dynamic Graphs
 
 <div align="center">
 
@@ -7,102 +7,27 @@
 ![PyTorch Geometric](https://img.shields.io/badge/PyTorch_Geometric-latest-green.svg)
 ![License](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-**A multi-task framework for Temporal Link Prediction by learning temporal transition policies on dynamic graphs.**
+
 
 </div>
+
+<p align="center">
+  <img src="./proposal-atlas.png" width="85%" alt="ATLAS Architecture">
+  <br>
+  <em>Figure 1. Overview of the ATLAS framework.</em>
+</p>
 
 ---
 
 # Overview
 
-Atlas is the part of my PhD research. Unlike conventional temporal graph models that directly predict future links, Atlas explicitly **learns how interactions evolve over time** by modeling the probability distribution over candidate temporal continuations of a graph trajectory.
-
----
-
-# Main Contributions
-
-- Learning temporal transition policies
-- Multi-task learning for temporal graphs
-- Attention-based candidate continuation modeling
-- Time-aware graph representation learning
-- End-to-end optimization
-- Dynamic neighborhood reasoning
-- Temporal random walk supervision
-
----
-
-# Model Architecture
-
-```
-                Seed Edge
-             (u, v, t)
-
-                 │
-                 ▼
-
-        Candidate Future Nodes
-
-                 │
-                 ▼
-
-      ┌───────────────────────┐
-      │ Temporal Encoder       │
-      │ Structural Features    │
-      │ Time Encoding          │
-      │ Semantic Features      │
-      └───────────────────────┘
-
-                 │
-       ┌─────────┴─────────┐
-       ▼                   ▼
-
- Transition Policy      Link Prediction
-      Head                    Head
-
-       │                      │
-       ▼                      ▼
-
- Walk Policy Loss        BCE Loss
-
-       └─────────┬───────────┘
-                 ▼
-
-      Multi-task Optimization
-```
+ATLAS is a multi-task framework for temporal link prediction in dynamic graphs. The main idea is to replace fixed temporal-walk transition rules with a learnable stochastic transition policy. For each trajectory \(u \rightarrow v \rightarrow x_i\), ATLAS builds a shared latent representation from structural, temporal, and trajectory information. We optimized two objectives: temporal link prediction as the primary task and the transition policy as an auxiliary task.
 
 ---
 
 # Methodology
 
-Atlas jointly optimizes two complementary objectives.
-
-## 1. Walk Policy Learning
-
-The first objective learns the probability distribution over candidate future nodes
-
-```
-π(x | u,v,t)
-```
-
-This auxiliary task encourages the model to understand temporal graph evolution.
-
-Different supervision strategies are supported:
-
-- Earliest continuation
-- Sampled continuation
-- Soft supervision
-
----
-
-## 2. Link Prediction
-
-The second objective predicts whether an edge will appear in the future.
-
-The learned transition policy acts as an auxiliary supervision signal that regularizes the temporal encoder.
-
----
-
-## Multi-task Objective
+Atlas jointly optimizes two complementary objectives through multi-task learning.
 
 ```
 L = λ_walk L_walk + λ_link L_link
@@ -110,22 +35,28 @@ L = λ_walk L_walk + λ_link L_link
 
 where
 
-- Walk Policy Loss learns graph evolution
+- Walk Policy Loss learns a probability distribution
 - Link Prediction Loss learns future interactions
+
+## 1. The Auxiliary Walk Policy 
+
+The first objective learns the probability distribution over candidate future nodes using a policy: 
+
+```
+π(x_i | u,v,t)
+```
+
+This auxiliary task encourages the model to understand temporal graph evolution and policy acts as an  supervision signal that regularizes the temporal encoder.
+
+We use a target supervision signal based in exponential decay function
 
 ---
 
-# Features
+## 2. Link Prediction
 
-- Dynamic graph representation learning
-- Temporal random walks
-- Attention pooling
-- Time encoding
-- Multi-task learning
-- Continuous-time graphs
-- Negative sampling
-- Temporal neighborhood sampling
-- PyTorch Geometric implementation
+The second objective predicts whether an edge will appear in the future.
+
+
 
 ---
 
@@ -163,12 +94,13 @@ Create a conda env and install all dependencies from file ``env.yml``
 The aim is learn two objetives at same time.
 
 ```math
+\mathcal{L}_{\mathrm{total}} = 
 \lambda_{\mathrm{link}}\mathcal{L}_{\mathrm{link}}
 +
 \lambda_{\mathrm{walk}}\mathcal{L}_{\mathrm{walk}}.
 
 ```
-1. We could learn the walk policy through a supervised exponential signal q and a policy $`\pi_\theta `$: 
+1. We learn the walk policy through a supervised exponential signal q and a policy $`\pi_\theta `$: 
 
 ```math
 \begin{equation}
@@ -192,6 +124,22 @@ q(x_i\mid v,t)
 \end{equation}
 ```
 
+```math
+\begin{equation}
+p_{uv} = P_\theta\left((u,v,t+\Delta t)\in E\right) = \sigma\left(g_\theta(h_{uv})\right).
+\end{equation}
+```
+
+```math
+\begin{equation}
+\mathcal{L}_{link}=
+-\left[
+y\log P_\theta
++
+(1-y)\log(1-P_\theta)
+\right],
+\end{equation}
+```
 
 Clean version :
 
@@ -208,60 +156,6 @@ or (in develop mode):
 python train_policy_distribution_supervised.py
 ```
 
-2. This second version use a different approach. Atlas learns a temporal transition policy using data-driven auxiliary supervision that integrates empirical transition frequencies and temporal recency:
-
-```math
-\begin{equation}
-q_{\mathrm{freq}}(x \mid u,v)
-=
-\frac{N(u,v,x)}
-{\sum_{x' \in \mathcal{C}(v,t)} N(u,v,x')}
-\end{equation}
-
-
-```
-
-```math
-\begin{equation}
-q_{\mathrm{recent}}(x \mid u,v,t)
-=
-\frac{
-\sum_{k \in \mathcal{E}_{u,v,x}}
-\exp(-\beta \Delta t_k)
-}{
-\sum_{x' \in \mathcal{C}(v,t)}
-\sum_{k \in \mathcal{E}_{u,v,x'}}
-\exp(-\beta \Delta t_k)
-}
-\end{equation}
-```
-
-```math
-\begin{equation}
-q_{\mathrm{obs}}(x \mid u,v,t)
-=
-\lambda_{\mathrm{mix}} q_{\mathrm{freq}}(x \mid u,v)
-+
-(1-\lambda_{\mathrm{mix}})
-q_{\mathrm{recent}}(x \mid u,v,t)
-\end{equation}
-```
-
-N(u, v, x) counts observed continuation u-v-x.
-
-Finally :
-
-```math
-\mathcal{L}_{walk}=
--\sum_{x_i \in \mathcal{N}(v,t)}
-q_{\mathrm{obs}}(x_i\mid v,t)\log\pi_\theta(x_i\mid u,v,t).
-```
-
-Run (in develop mode):
-
-```bash
-python train_policy_distribution_drivendata.py
-```
 ---
 
 # Evaluation
@@ -277,30 +171,14 @@ Metrics
 - ROC-AUC
 - Average Precision (AP)
 
----
-
-# Experimental Settings
-
-Atlas supports
-
-- Single-task learning
-- Multi-task learning
-- Earliest supervision
-- Sampled supervision
-- Soft supervision
-- Attention pooling
-- Ablation studies
-
----
-
 # Citation
 
 If you use Atlas in your research, please cite the corresponding publication (to be released).
 
 ```bibtex
 @misc{atlas2026,
-  title={Atlas: A multi-task framework for Temporal Link Prediction by learning temporal transition policies on dynamic graphs.},
-  author={L. F. Steve Ataucuri Cruz},
+  title={ATLAS: Auxiliary Temporal Learning of Adaptive Walk Policies for Link Prediction in Dynamic Graphs},
+  author={L. F. Steve Ataucuri Cruz, Andrade Lopes Alneu},
   year={2026},
   note={PhD Research Project},
 }

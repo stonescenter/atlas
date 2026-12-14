@@ -375,7 +375,7 @@ class ContextBase(Dataset):
             candidate_nodes = set(self.graph.get_neighbors(
                 dst,
                 timestamp=ts,
-                is_fordward=False,
+                is_fordward=False, # historical interactions < ts
                 undirected=True,
                 unique=True,
             ))
@@ -477,25 +477,19 @@ class TemporalWalkLinkDataset(ContextBase):
             src = int(sample["src"])
             dst = int(sample["dst"])
             ts = float(sample["ts"])
-            
+
+            # positive context is used for walk policy learning
+            # this represents future/past neighbors of the node dst
             pos_context = self.build_context(node=dst, ts=ts, is_forward=is_fordward)
             if pos_context is None:
                 continue
-            
-            '''
-                old version
-                neg_dst = np.random.randint(0, num_nodes)
-                tries = 0
 
-                while (neg_dst == dst or neg_dst == src) and tries < 20:
-                    neg_dst = np.random.randint(0, num_nodes)
-                    tries += 1
-            '''
-            
+            #  negative dst            
             neg_dst = self.sample_negative_node(src=src, dst=dst, ts=ts)
             if neg_dst is None:
                 continue
 
+            # negative context is used for link prediction learning
             neg_context = self.build_context(node=neg_dst, ts=ts)
             if neg_context is None:
                 continue
@@ -648,7 +642,6 @@ class TemporalWalkSupervisionDataset(ContextBase):
                     median_delta = np.median(valid_deltas)
                     beta = np.log(2.0) / median_delta
 
-                    
                 probs = temporal_target_distribution(
                     times=pos_context["neighbors_times"], 
                     mask=pos_context["neighbors_masks"], 
@@ -663,55 +656,6 @@ class TemporalWalkSupervisionDataset(ContextBase):
 
             self.examples.append(example)
 
-    def sample_negative_node(self, src, dst, ts=None, pool_size=16):
-        """
-            the negative node is likely to be:
-                - A neighbor of the true destination dst;
-                - Not equal to src or dst, but degree-similar to dst.
-
-            Conceptually, it creates a degree-aware hard negative.
-        """
-        if self.num_nodes <= 0:
-            return int(dst)
-        seen = {src, dst}
-
-        # get neighbors of dst
-        if ts is None:
-            candidate_nodes = set(self.graph.get_neighbors(dst, undirected=True, unique=True))
-        else:    
-            candidate_nodes = set(self.graph.get_neighbors(
-                dst,
-                timestamp=ts,
-                is_fordward=False,
-                undirected=True,
-                unique=True,
-            ))
-
-        # instead of random negatives, it samples nodes structurally close to dst.
-        # candidate_nodes = [node for node in candidate_nodes if node not in seen]
-        # we check if the edge exists before the current timestamp,
-        # and if it does, we exclude it from the candidate pool.
-        candidate_nodes = [node 
-                           for node in candidate_nodes 
-                           if node not in seen and not self.graph.edge_exists_before(src, node, ts)]
-        
-        #It limits the candidate pool to at most 16 nodes.
-        if len(candidate_nodes) > pool_size:
-            candidate_nodes = list(np.random.choice(candidate_nodes, size=pool_size, replace=False))
-        if not candidate_nodes:
-            return None
-
-        # Nodes with degree similar to dst receive higher probability.
-        dst_degree = self.graph.get_degree(dst)
-        weights = np.ones(len(candidate_nodes), dtype=np.float32)
-        for idx, node in enumerate(candidate_nodes):
-            degree_gap = abs(self.graph.get_degree(node) - dst_degree)
-            weights[idx] = 1.0 + 1.0 / (1.0 + degree_gap)
-        weights = np.maximum(weights, 1e-6)
-        probs = weights / weights.sum()
-        return int(np.random.choice(candidate_nodes, p=probs))
-
-    
     def __getitem__(self, idx):
         '''
         In every epoch get different sample  
@@ -747,7 +691,6 @@ class TemporalWalkSupervisionDatasetFeat(ContextBase):
         num_nodes,
         node_features,
         edge_features,
-        pad_node=None,
         supervision_mode="soft",
         beta=0.1,
         is_fordward=True
@@ -759,7 +702,6 @@ class TemporalWalkSupervisionDatasetFeat(ContextBase):
         self.num_nodes = num_nodes
         self.node_features = np.asarray(node_features)
         self.edge_features = np.asarray(edge_features)
-        self.pad_node = pad_node
 
         self.node_feature_dim = 0
         if self.node_features is not None:
@@ -925,60 +867,6 @@ class TemporalWalkSupervisionDatasetFeat(ContextBase):
                 example["target_probs"] = probs.astype(np.float32)
 
             self.examples.append(example)
-
-    def sample_negative_node(self, src, dst, ts=None, pool_size=16):
-        """
-            the negative node is likely to be:
-
-            a neighbor of the true destination dst;
-            not equal to src or dst;
-            degree-similar to dst.
-
-            Conceptually, it creates a degree-aware hard negative.
-        """
-        if self.num_nodes <= 0:
-            return int(dst)
-        seen = {src, dst}
-        if ts is None:
-            candidate_nodes = set(self.graph.get_neighbors(dst, undirected=True, unique=True))
-        else:
-            # sampling from neighbors of dst
-            candidate_nodes = set(
-                self.graph.get_neighbors(
-                    dst,
-                    timestamp=ts,
-                    is_fordward=False,
-                    undirected=True,
-                    unique=True,
-                )
-            )
-
-        # instead of random negatives, it samples nodes structurally close to dst.
-        # candidate_nodes = [node for node in candidate_nodes if node not in seen]
-        # we check if the edge exists before the current timestamp, and if it does, we exclude it from the candidate pool.
-        candidate_nodes = [
-            node for node in candidate_nodes 
-            if node not in seen and 
-                    not self.graph.edge_exists_before(src, node, ts)
-        ]
-        
-        #It limits the candidate pool to at most 16 nodes.
-        if len(candidate_nodes) > pool_size:
-            candidate_nodes = list(np.random.choice(candidate_nodes, size=pool_size, replace=False))
-        if not candidate_nodes:
-            #return int(dst)
-            return None
-
-        # Nodes with degree similar to dst receive higher probability.
-        dst_degree = self.graph.get_degree(dst)
-        weights = np.ones(len(candidate_nodes), dtype=np.float32)
-        for idx, node in enumerate(candidate_nodes):
-            degree_gap = abs(self.graph.get_degree(node) - dst_degree)
-            weights[idx] = 1.0 + 1.0 / (1.0 + degree_gap)
-        weights = np.maximum(weights, 1e-6)
-        probs = weights / weights.sum()
-        return int(np.random.choice(candidate_nodes, p=probs))
-
     
     def __getitem__(self, idx):
         '''
